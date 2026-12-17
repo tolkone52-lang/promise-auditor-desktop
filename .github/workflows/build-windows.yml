@@ -1,0 +1,71 @@
+name: Build Windows App
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Install dependencies into portable lib
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install --target ./build/lib -r requirements.txt
+
+      - name: Download Python embeddable
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile "python-embed.zip"
+          Expand-Archive -Path "python-embed.zip" -DestinationPath "build/python" -Force
+          $pthFile = Get-ChildItem "build/python" -Filter "*._pth" | Select-Object -First 1
+          Add-Content -Path $pthFile.FullName -Value "`n../lib"
+          Add-Content -Path $pthFile.FullName -Value ".."
+          Add-Content -Path $pthFile.FullName -Value "import site"
+
+      - name: Prepare app files and launcher
+        shell: pwsh
+        run: |
+          Copy-Item app.py build\app.py
+          Copy-Item requirements.txt build\requirements.txt
+          if (Test-Path README.md) { Copy-Item README.md build\README.md }
+
+          $bat = @"
+          @echo off
+          chcp 65001 >nul
+          cd /d "%~dp0"
+          set HF_HOME=%~dp0models
+          set HF_ENDPOINT=https://hf-mirror.com
+          set GRADIO_ANALYTICS_ENABLED=False
+          echo ================================================
+          echo Запуск AI-Аудитора обещаний...
+          echo Первый запуск скачает нейросеть (около 3 ГБ).
+          echo Подождите и не закрывайте окно.
+          echo ================================================
+          python\python.exe app.py
+          pause
+          "@
+          Set-Content -Path "build\run.bat" -Value $bat -Encoding UTF8
+
+      - name: Zip portable app
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build\* -DestinationPath promise-auditor-windows.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: promise-auditor-windows
+          path: promise-auditor-windows.zip
