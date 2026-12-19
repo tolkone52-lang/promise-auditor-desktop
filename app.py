@@ -13,98 +13,136 @@ pipe = pipeline(
 )
 print("Нейросеть готова!")
 
-def check_vk(vk_token, client_name, sheet_url):
-    if not vk_token or not client_name or not sheet_url:
-        return "Ошибка: заполните все поля (токен ВК, имя клиента, ссылку на таблицу)."
 
-    try:
-        # 1. Подключаемся к ВК и берем последнее сообщение сообщества
-        vk_session = vk_api.VkApi(token=vk_token.strip())
-        vk = vk_session.get_api()
-        conversations = vk.messages.getConversations(count=1)['items']
+def extract_promises(text: str) -> dict:
+    prompt = (
+        "Прочитай переписку и выпиши обещания в формате JSON. "
+        "Ключи: 'скидка', 'срок', 'доставка'. "
+        f"Текст: {text}"
+    )
+    messages = [
+        {"role": "system", "content": "Ты — ИИ-аудитор. Отвечай ТОЛЬКО валидным JSON."},
+        {"role": "user", "content": prompt},
+    ]
+    output = pipe(messages, max_new_tokens=60)
+    raw_result = output[0]["generated_text"][-1]["content"]
+    json_match = re.search(r"\{.*\}", raw_result, re.DOTALL)
+    clean_json_str = json_match.group(0) if json_match else raw_result
+    return json.loads(clean_json_str)
 
-        if not conversations:
-            return "В сообществе нет ни одного сообщения."
 
-        last_msg = conversations[0]['last_message']
-        text = last_msg['text']
-
-        # 2. Читаем таблицу CRM по ссылке
-        csv_url = sheet_url.strip()
-        if "/edit" in csv_url:
-            csv_url = csv_url.split("/edit")[0] + "/export?format=csv"
-
-        df = pd.read_csv(csv_url)
-        client_row = df[df['Имя клиента'].astype(str).str.lower() == client_name.strip().lower()]
-
-        if client_row.empty:
-            return f"Клиент '{client_name}' не найден в таблице CRM."
-
-        crm_discount = str(client_row.iloc[0]['Скидка']).strip()
-
-        # 3. Просим нейросеть вытащить обещания
-        prompt = (
-            "Прочитай переписку и выпиши обещания в формате JSON. "
-            "Ключи: 'скидка', 'срок', 'доставка'. "
-            f"Текст: {text}"
+def build_report(text: str, client_name: str, crm_discount: str) -> str:
+    promises = extract_promises(text)
+    lines = [
+        f"📩 Последнее сообщение из ВК: {text}",
+        f"📊 Скидка в CRM для {client_name}: {crm_discount}%",
+        "",
+        "--- РЕЗУЛЬТАТ АУДИТА ---",
+    ]
+    alerts = []
+    if promises.get("скидка") and crm_discount not in str(promises.get("скидка")):
+        alerts.append(
+            f"🚨 ВНИМАНИЕ! В переписке пообещали скидку {promises.get('скидка')}, "
+            f"а в CRM указано {crm_discount}%"
         )
-        messages = [
-            {"role": "system", "content": "Ты — ИИ-аудитор. Отвечай ТОЛЬКО валидным JSON."},
-            {"role": "user", "content": prompt},
-        ]
-        output = pipe(messages, max_new_tokens=60)
-        raw_result = output[0]['generated_text'][-1]['content']
+    if promises.get("срок") and promises.get("срок") != "null":
+        alerts.append(
+            f"🚨 ВНИМАНИЕ! Пообещали срок «{promises.get('срок')}», "
+            "но в CRM дедлайн не зафиксирован!"
+        )
+    if alerts:
+        lines.extend(alerts)
+    else:
+        lines.append("✅ Расхождений не найдено.")
+    return "\n".join(lines)
 
-        json_match = re.search(r'\{.*\}', raw_result, re.DOTALL)
-        clean_json_str = json_match.group(0) if json_match else raw_result
-        promises = json.loads(clean_json_str)
 
-        # 4. Формируем отчет
-        lines = [
-            f"📩 Последнее сообщение из ВК: {text}",
-            f"📊 Скидка в CRM для {client_name}: {crm_discount}%",
-            "",
-            "--- РЕЗУЛЬТАТ АУДИТА ---"
-        ]
+def sheet_url_to_csv(url: str) -> str:
+    url = url.strip()
+    match = re.search(r"/d/([a-zA-Z0-9-_]+)", url)
+    if not match:
+        return url
+    sheet_id = match.group(1)
+    gid_match = re.search(r"[#&?]gid=(\d+)", url)
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
+    if gid_match:
+        csv_url += f"&gid={gid_match.group(1)}"
+    return csv_url
 
-        alerts = []
-        if promises.get("скидка") and crm_discount not in str(promises.get("скидка")):
-            alerts.append(
-                f"🚨 ВНИМАНИЕ! В ВК пообещали скидку {promises.get('скидка')}, "
-                f"а в CRM указано {crm_discount}%"
-            )
-        if promises.get("срок") and promises.get("срок") != "null":
-            alerts.append(
-                f"🚨 ВНИМАНИЕ! Пообещали срок {promises.get('срок')}, "
-                "но в CRM его нет!"
-            )
 
-        if alerts:
-            lines.extend(alerts)
-        else:
-            lines.append("✅ Расхождений не найдено.")
-
-        return "\n".join(lines)
-
+def run_demo():
+    text = "Менеджер: Здравствуйте! Согласовал для вас скидку 20%, доставим к пятнице."
+    try:
+        return build_report(text, "ООО Ромашка", "10")
     except Exception as e:
         return f"Ошибка: {e}"
 
-# Создаем окно программы
-iface = gr.Interface(
-    fn=check_vk,
-    inputs=[
-        gr.Textbox(label="Токен ВК (скрыт)", type="password"),
-        gr.Textbox(label="Имя клиента (как в таблице)", placeholder="ООО Ромашка"),
-        gr.Textbox(
+
+def check_vk(vk_token, client_name, sheet_url):
+    if not vk_token or not client_name or not sheet_url:
+        return "Ошибка: заполните все поля (токен ВК, имя клиента, ссылку на таблицу)."
+    try:
+        vk_session = vk_api.VkApi(token=vk_token.strip())
+        vk = vk_session.get_api()
+        conversations = vk.messages.getConversations(count=1)["items"]
+        if not conversations:
+            return "В сообществе нет ни одного сообщения."
+        last_msg = conversations[0]["last_message"]
+        text = last_msg.get("text", "").strip()
+        if not text:
+            return "Последнее сообщение пустое (возможно, это вложение). Напишите текстовое сообщение в сообщество."
+
+        csv_url = sheet_url_to_csv(sheet_url)
+        df = pd.read_csv(csv_url)
+        df.columns = [str(c).strip() for c in df.columns]
+
+        client_row = df[
+            df["Имя клиента"].astype(str).str.strip().str.lower() == client_name.strip().lower()
+        ]
+        if client_row.empty:
+            return f"Клиент '{client_name}' не найден в таблице CRM. Проверьте написание имени."
+
+        crm_discount = str(client_row.iloc[0]["Скидка"]).replace("%", "").strip()
+        return build_report(text, client_name.strip(), crm_discount)
+    except Exception as e:
+        return f"Ошибка: {e}"
+
+
+with gr.Blocks(title="AI-Аудитор обещаний") as iface:
+    gr.Markdown("# 🕵️‍♂️ AI-Аудитор обещаний")
+    gr.Markdown(
+        "Сервис сверяет обещания менеджеров из ВКонтакте с вашей базой клиентов "
+        "и показывает расхождения руководителю."
+    )
+
+    with gr.Tab("🎬 Демо-режим (посмотреть сразу)"):
+        gr.Markdown(
+            "Нажмите кнопку ниже — агент проверит пример переписки менеджера "
+            "и покажет, как выглядит отчет о нарушении. **Никаких настроек и токенов не нужно.**"
+        )
+        demo_btn = gr.Button("Показать пример проверки", variant="primary")
+        demo_output = gr.Textbox(label="Пример отчета", lines=8)
+        demo_btn.click(fn=run_demo, inputs=[], outputs=demo_output)
+
+    with gr.Tab("🔌 Проверить ВКонтакте"):
+        gr.Markdown(
+            "Введите токен сообщества ВК, имя клиента и ссылку на Google Таблицу. "
+            "Пароль от страницы ВК не нужен — только ключ доступа сообщества."
+        )
+        with gr.Row():
+            vk_token = gr.Textbox(label="Токен ВК (скрыт)", type="password")
+            client_name = gr.Textbox(label="Имя клиента (как в таблице)", placeholder="ООО Ромашка")
+        sheet_url = gr.Textbox(
             label="Ссылка на Google Таблицу",
-            placeholder="https://docs.google.com/spreadsheets/d/.../edit"
-        ),
-    ],
-    outputs=gr.Textbox(label="Отчет для руководителя", lines=8),
-    title="🕵️‍♂️ AI-Аудитор обещаний (Проверка по кнопке)",
-    description="Вставьте токен, имя клиента и ссылку на таблицу, затем нажмите «Проверить»."
-)
+            placeholder="https://docs.google.com/spreadsheets/d/.../edit",
+        )
+        check_btn = gr.Button("Проверить новые сообщения", variant="primary")
+        audit_output = gr.Textbox(label="Отчет для руководителя", lines=8)
+        check_btn.click(
+            fn=check_vk,
+            inputs=[vk_token, client_name, sheet_url],
+            outputs=audit_output,
+        )
 
 if __name__ == "__main__":
-    # Запускаем локальный сайт и открываем его в браузере по умолчанию
     iface.launch(inbrowser=True)
