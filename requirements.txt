@@ -5,3 +5,5 @@ vk-api>=11.9.9
 transformers>=4.40.0
 accelerate>=0.30.0
 torch
+python-docx
+pypdf
