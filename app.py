@@ -71,16 +71,79 @@ def sheet_url_to_csv(url: str) -> str:
     return csv_url
 
 
-def get_crm_discount(client_name: str, sheet_url: str) -> str:
-    csv_url = sheet_url_to_csv(sheet_url)
-    df = pd.read_csv(csv_url)
+def parse_clients_txt(path: str) -> pd.DataFrame:
+    rows = []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            low = line.lower()
+            if "имя" in low and "скидк" in low:
+                continue
+            parts = None
+            for sep in [";", "\t", ","]:
+                if sep in line:
+                    parts = [p.strip() for p in line.split(sep)]
+                    break
+            if not parts:
+                parts = [line]
+            name = parts[0]
+            discount = parts[1] if len(parts) > 1 else "0"
+            deadline = parts[2] if len(parts) > 2 else ""
+            rows.append({"Имя клиента": name, "Скидка": discount, "Срок": deadline})
+    if not rows:
+        raise ValueError("В текстовом файле не найдено строк с данными клиентов.")
+    return pd.DataFrame(rows)
+
+
+def read_clients_file(path: str) -> pd.DataFrame:
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        return pd.read_excel(path)
+    if ext == ".csv":
+        return pd.read_csv(path)
+    if ext == ".txt":
+        return parse_clients_txt(path)
+    if ext == ".xls":
+        raise ValueError("Формат .xls не поддерживается. Сохраните файл как .xlsx.")
+    raise ValueError(f"Формат {ext} не поддерживается. Используйте .xlsx, .csv или .txt.")
+
+
+def load_clients_df(source_type: str, sheet_url: str, file_obj, manual_df) -> pd.DataFrame:
+    if source_type == "Google Таблица":
+        if not sheet_url or not sheet_url.strip():
+            raise ValueError("Укажите ссылку на Google Таблицу.")
+        df = pd.read_csv(sheet_url_to_csv(sheet_url))
+    elif source_type == "Файл с компьютера":
+        if not file_obj:
+            raise ValueError("Загрузите файл с базой клиентов (.xlsx, .csv или .txt).")
+        df = read_clients_file(file_obj)
+    elif source_type == "Ввести вручную":
+        if manual_df is None or len(manual_df) == 0:
+            raise ValueError("Заполните таблицу клиентов вручную.")
+        df = manual_df.copy()
+    else:
+        raise ValueError("Неизвестный источник базы клиентов.")
+
     df.columns = [str(c).strip() for c in df.columns]
-    client_row = df[
+    if "Имя клиента" in df.columns:
+        df = df[df["Имя клиента"].astype(str).str.strip() != ""]
+
+    if "Имя клиента" not in df.columns or "Скидка" not in df.columns:
+        raise ValueError("В базе клиентов должны быть колонки «Имя клиента» и «Скидка».")
+    return df
+
+
+def get_crm_discount(client_name: str, df: pd.DataFrame) -> str:
+    row = df[
         df["Имя клиента"].astype(str).str.strip().str.lower() == client_name.strip().lower()
     ]
-    if client_row.empty:
-        raise ValueError(f"Клиент '{client_name}' не найден в таблице CRM. Проверьте написание имени.")
-    return str(client_row.iloc[0]["Скидка"]).replace("%", "").strip()
+    if row.empty:
+        raise ValueError(
+            f"Клиент '{client_name}' не найден в базе. Проверьте написание имени."
+        )
+    return str(row.iloc[0]["Скидка"]).replace("%", "").strip()
 
 
 def extract_text_from_file(file_path: str) -> str:
@@ -112,10 +175,15 @@ def run_demo():
         return f"Ошибка: {e}"
 
 
-def check_vk(vk_token, client_name, sheet_url):
-    if not vk_token or not client_name or not sheet_url:
-        return "Ошибка: заполните все поля (токен сообщества ВК, имя клиента, ссылку на таблицу)."
+def check_vk(source_type, sheet_url, base_file, manual_table, client_name, vk_token):
+    if not vk_token:
+        return "Ошибка: введите токен сообщества ВК."
+    if not client_name:
+        return "Ошибка: укажите имя клиента."
     try:
+        df = load_clients_df(source_type, sheet_url, base_file, manual_table)
+        crm_discount = get_crm_discount(client_name, df)
+
         vk_session = vk_api.VkApi(token=vk_token.strip())
         vk = vk_session.get_api()
         conversations = vk.messages.getConversations(count=1)["items"]
@@ -125,20 +193,23 @@ def check_vk(vk_token, client_name, sheet_url):
         text = last_msg.get("text", "").strip()
         if not text:
             return "Последнее сообщение пустое (возможно, это вложение). Напишите текстовое сообщение в сообщество."
-        crm_discount = get_crm_discount(client_name, sheet_url)
         return build_report(text, client_name.strip(), crm_discount)
     except Exception as e:
         return f"Ошибка: {e}"
 
 
-def check_document(file_path, client_name, sheet_url):
-    if not file_path or not client_name or not sheet_url:
-        return "Ошибка: загрузите документ, укажите имя клиента и ссылку на таблицу."
+def check_document(source_type, sheet_url, base_file, manual_table, client_name, doc_file):
+    if not doc_file:
+        return "Ошибка: загрузите документ для проверки."
+    if not client_name:
+        return "Ошибка: укажите имя клиента."
     try:
-        text = extract_text_from_file(file_path)
+        df = load_clients_df(source_type, sheet_url, base_file, manual_table)
+        crm_discount = get_crm_discount(client_name, df)
+
+        text = extract_text_from_file(doc_file)
         if not text.strip():
             return "Не удалось извлечь текст из документа."
-        crm_discount = get_crm_discount(client_name, sheet_url)
         return build_report(text, client_name.strip(), crm_discount)
     except Exception as e:
         return f"Ошибка: {e}"
@@ -151,13 +222,59 @@ with gr.Blocks(title="AI-Аудитор обещаний") as iface:
         "и показывает расхождения руководителю."
     )
 
-    with gr.Tab("🎬 Демо-режим (посмотреть сразу)"):
+    gr.Markdown("## 📊 База клиентов")
+    gr.Markdown(
+        "Выберите, откуда программа берёт данные клиентов. "
+        "В любом источнике нужны колонки **«Имя клиента»** и **«Скидка»** "
+        "(третья колонка «Срок» — необязательна)."
+    )
+    source_type = gr.Radio(
+        choices=["Google Таблица", "Файл с компьютера", "Ввести вручную"],
+        value="Google Таблица",
+        label="Источник базы клиентов",
+    )
+    with gr.Column(visible=True) as google_group:
+        sheet_url = gr.Textbox(
+            label="Ссылка на Google Таблицу",
+            placeholder="https://docs.google.com/spreadsheets/d/.../edit",
+        )
+    with gr.Column(visible=False) as file_group:
+        base_file = gr.File(
+            label="Файл с базой клиентов (.xlsx, .csv, .txt)",
+            file_types=[".xlsx", ".csv", ".txt"],
+            type="filepath",
+        )
+    with gr.Column(visible=False) as manual_group:
+        manual_table = gr.Dataframe(
+            headers=["Имя клиента", "Скидка", "Срок"],
+            value=[["ООО Ромашка", "10", ""], ["Иван Иванов", "5", ""]],
+            datatype=["str", "str", "str"],
+            type="pandas",
+            label="Таблица клиентов (можно редактировать)",
+            interactive=True,
+        )
+    client_name = gr.Textbox(
+        label="Имя клиента (как в базе)",
+        placeholder="ООО Ромашка",
+    )
+
+    def update_source_visibility(source):
+        return (
+            gr.update(visible=source == "Google Таблица"),
+            gr.update(visible=source == "Файл с компьютера"),
+            gr.update(visible=source == "Ввести вручную"),
+        )
+
+    source_type.change(
+        fn=update_source_visibility,
+        inputs=source_type,
+        outputs=[google_group, file_group, manual_group],
+    )
+
+    with gr.Tab("🎬 Демо-режим"):
         gr.Markdown(
-            "**В демо-режиме токен не нужен:** пример переписки уже встроен в программу. "
-            "Нажмите кнопку ниже — и вы увидите, как выглядит отчёт о нарушении.\n\n"
-            "Чтобы проверить переписку **вашего** сообщества ВК, перейдите на вкладку "
-            "**«🔌 Проверить ВКонтакте»**. Чтобы проверить документ с компьютера — "
-            "вкладка **«📄 Проверить документ»**."
+            "**В демо-режиме ничего заполнять не нужно.** Нажмите кнопку — программа покажет "
+            "пример отчёта о нарушении."
         )
         demo_btn = gr.Button("Показать пример проверки", variant="primary")
         demo_output = gr.Textbox(label="Пример отчёта", lines=8)
@@ -165,45 +282,34 @@ with gr.Blocks(title="AI-Аудитор обещаний") as iface:
 
     with gr.Tab("🔌 Проверить ВКонтакте"):
         gr.Markdown(
-            "Для проверки вашего сообщества заполните три поля ниже.\n\n"
-            "**Что такое токен ВК?** Это ключ доступа вашего сообщества, а **не пароль от личной страницы**. "
-            "Он создаётся в настройках сообщества: Управление → Работа с API → Создать ключ "
-            "(галочки «Управление сообществом» и «Сообщения сообщества»). "
-            "Ключ можно в любой момент отозвать в настройках ВК."
+            "Введите токен сообщества ВК и нажмите кнопку. "
+            "**Токен ВК — это ключ доступа сообщества, а не пароль от личной страницы.** "
+            "Создаётся в управлении сообществом: Работа с API → Создать ключ."
         )
-        with gr.Row():
-            vk_token = gr.Textbox(label="Токен сообщества ВК (скрыт)", type="password")
-            client_name = gr.Textbox(label="Имя клиента (как в таблице)", placeholder="ООО Ромашка")
-        sheet_url = gr.Textbox(
-            label="Ссылка на Google Таблицу",
-            placeholder="https://docs.google.com/spreadsheets/d/.../edit",
-        )
+        vk_token = gr.Textbox(label="Токен сообщества ВК (скрыт)", type="password")
         check_btn = gr.Button("Проверить новые сообщения", variant="primary")
         audit_output = gr.Textbox(label="Отчёт для руководителя", lines=8)
         check_btn.click(
             fn=check_vk,
-            inputs=[vk_token, client_name, sheet_url],
+            inputs=[source_type, sheet_url, base_file, manual_table, client_name, vk_token],
             outputs=audit_output,
         )
 
     with gr.Tab("📄 Проверить документ"):
         gr.Markdown(
-            "Загрузите документ с компьютера (`.txt`, `.docx`, `.pdf` или `.xlsx`), "
-            "укажите имя клиента и ссылку на Google Таблицу. Программа извлечёт текст "
-            "и проверит обещания так же, как для сообщения из ВК."
+            "Загрузите документ с компьютера (`.txt`, `.docx`, `.pdf` или `.xlsx`) — "
+            "программа извлечёт текст и проверит обещания так же, как для сообщения из ВК."
         )
-        with gr.Row():
-            file_input = gr.File(label="Документ (.txt, .docx, .pdf, .xlsx)", type="filepath")
-            client_name_doc = gr.Textbox(label="Имя клиента (как в таблице)", placeholder="ООО Ромашка")
-        sheet_url_doc = gr.Textbox(
-            label="Ссылка на Google Таблицу",
-            placeholder="https://docs.google.com/spreadsheets/d/.../edit",
+        doc_file = gr.File(
+            label="Документ для проверки",
+            file_types=[".txt", ".docx", ".pdf", ".xlsx"],
+            type="filepath",
         )
         check_doc_btn = gr.Button("Проверить документ", variant="primary")
         doc_output = gr.Textbox(label="Отчёт для руководителя", lines=8)
         check_doc_btn.click(
             fn=check_document,
-            inputs=[file_input, client_name_doc, sheet_url_doc],
+            inputs=[source_type, sheet_url, base_file, manual_table, client_name, doc_file],
             outputs=doc_output,
         )
 
